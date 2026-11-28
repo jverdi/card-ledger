@@ -18,13 +18,24 @@ struct CardRectangle: Equatable {
     var center: CGPoint {
         CGPoint(x:points.map(\.x).reduce(0,+)/4,y:points.map(\.y).reduce(0,+)/4)
     }
-    var cardProportions: Bool {
-        guard points.count == 4, confidence >= 0.7, crop.valid,
-              pixelSize.width > 0, pixelSize.height > 0 else { return false }
+    var aspectRatio: CGFloat {
+        guard points.count == 4, pixelSize.width > 0, pixelSize.height > 0 else { return 0 }
         func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot((a.x-b.x)*pixelSize.width, (a.y-b.y)*pixelSize.height) }
         let width = (distance(points[0], points[1]) + distance(points[3], points[2])) / 2
         let height = (distance(points[0], points[3]) + distance(points[1], points[2])) / 2
-        return (0.55...0.84).contains(min(width,height) / max(width,height)) && area >= 0.12
+        return min(width,height) / max(width,height)
+    }
+    var cardProportions: Bool {
+        confidence >= 0.7 && crop.valid && (0.55...0.84).contains(aspectRatio) && area >= 0.12
+    }
+    func encloses(_ other: CardRectangle) -> Bool {
+        guard area > other.area, points.count == 4 else { return false }
+        return other.points.allSatisfy { p in
+            points.indices.allSatisfy { i in
+                let a = points[i], b = points[(i + 1) % 4]
+                return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) >= -0.01
+            }
+        }
     }
     var likelyCard: Bool {
         cardProportions && area <= 0.88 &&
@@ -36,16 +47,19 @@ struct CardRectangle: Equatable {
     }
 }
 
-// Use the same selection for the camera, imports and recovered legacy crops.
+// Share rectangle detection between the camera, imports and recovered legacy crops.
 // Vision's result order is not a size ranking. Ask for all observations so a
 // statistics table cannot consume the limit before the actual card is returned.
 enum CardBoundaryDetector {
     static func detect(in image: CIImage) throws -> CardRectangle? {
+        outermost(try proposals(in: image))
+    }
+    static func proposals(in image: CIImage) throws -> [CardRectangle] {
         let request = request()
         try VNImageRequestHandler(ciImage:image).perform([request])
         var candidates = rectangles(request.results ?? [],size:image.extent.size)
         if let edges = CardEdgeLines.detect(image) { candidates.append(edges) }
-        return outermost(candidates)
+        return candidates
     }
     static func request() -> VNDetectRectanglesRequest {
         let request = VNDetectRectanglesRequest()
@@ -164,6 +178,7 @@ final class AutoScanCamera: NSObject, ObservableObject, AVCaptureVideoDataOutput
     private var focusUpdatedAt = -Double.infinity
     private var generation = 0
     private var gate = CaptureGate()
+    private var boundary = LiveCardBoundary()
     private var lastFrame = 0.0
 
     func start() {
@@ -215,7 +230,7 @@ final class AutoScanCamera: NSObject, ObservableObject, AVCaptureVideoDataOutput
                     self.device = device; self.configured = true
                     self.subjectObserver = NotificationCenter.default.addObserver(forName:AVCaptureDevice.subjectAreaDidChangeNotification,object:device,queue:nil) { [weak self] _ in
                         self?.queue.async { [weak self] in
-                            guard let self, self.enabled, CACurrentMediaTime()-self.focusUpdatedAt > 1 else { return }
+                            guard let self, self.enabled, self.boundary.outline == nil, CACurrentMediaTime()-self.focusUpdatedAt > 1 else { return }
                             self.refocus(at:self.focusPoint)
                         }
                     }
@@ -233,6 +248,7 @@ final class AutoScanCamera: NSObject, ObservableObject, AVCaptureVideoDataOutput
     func prepareBack() {
         queue.async {
             self.generation += 1
+            self.boundary = LiveCardBoundary()
             if !self.frontCaptured { self.gate.reset(); self.frontCaptured = true }
             self.captureAllowed = false; self.enabled = true
         }
@@ -244,12 +260,14 @@ final class AutoScanCamera: NSObject, ObservableObject, AVCaptureVideoDataOutput
     func pauseCapture() { queue.async { self.captureAllowed = false; self.gate.restartHold() } }
     func armNextFront() {
         queue.async {
+            self.boundary = LiveCardBoundary()
             self.frontCaptured = false; self.captureAllowed = true; self.enabled = true
             self.gate.restartHold()
         }
     }
     func suspend() {
         queue.async {
+            self.boundary = LiveCardBoundary()
             self.generation += 1; self.wanted = false; self.enabled = false
             // Preserve an already-observed flip through app interruptions and the photo picker.
             self.gate.restartHold()
@@ -273,71 +291,73 @@ final class AutoScanCamera: NSObject, ObservableObject, AVCaptureVideoDataOutput
         // Video frames are physically rotated 90 degrees; device focus coordinates are landscape.
         CGPoint(x:portraitPoint.y,y:1-portraitPoint.x)
     }
-    private func appearance(of image: CIImage, rectangle: CardRectangle?) -> [UInt8]? {
-        guard let points = rectangle?.points else { return nil }
-        let xs = points.map(\.x), ys = points.map(\.y)
-        let bounds = CGRect(x:xs.min()!*image.extent.width,y:(1-ys.max()!)*image.extent.height,
-                            width:(xs.max()!-xs.min()!)*image.extent.width,height:(ys.max()!-ys.min()!)*image.extent.height)
-        let cropped = image.cropped(to:bounds).transformed(by:CGAffineTransform(translationX:-bounds.minX,y:-bounds.minY))
-            .transformed(by:CGAffineTransform(scaleX:16/bounds.width,y:16/bounds.height))
-        var bytes = [UInt8](repeating:0,count:16*16*4)
-        bytes.withUnsafeMutableBytes { raw in
-            context.render(cropped,toBitmap:raw.baseAddress!,rowBytes:64,bounds:CGRect(x:0,y:0,width:16,height:16),format:.RGBA8,colorSpace:CGColorSpaceCreateDeviceRGB())
-        }
-        var luminance = [UInt8]()
-        for index in stride(from:0,to:bytes.count,by:4) {
-            let red = Int(bytes[index])
-            let green = Int(bytes[index+1])
-            let blue = Int(bytes[index+2])
-            luminance.append(UInt8((red + green + blue) / 3))
-        }
-        return luminance
+    private func edgeSamples(in image: CIImage) -> LiveCardEdges? {
+        let scale = min(1, 320 / max(image.extent.width, image.extent.height))
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = context.createCGImage(small, from: small.extent, format: .RGBA8,
+                                             colorSpace: CGColorSpaceCreateDeviceRGB()),
+              let data = cg.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
+        return LiveCardEdges(bytes: Array(UnsafeBufferPointer(start: bytes, count: cg.bytesPerRow * cg.height)),
+                             width: cg.width, height: cg.height, rowBytes: cg.bytesPerRow)
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = CACurrentMediaTime()
         guard enabled, now-lastFrame >= 0.10, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFrame = now
-        do {
-            let size = CGSize(width:CVPixelBufferGetWidth(buffer),height:CVPixelBufferGetHeight(buffer))
-            let rectangle = try CardBoundaryDetector.detect(in:CIImage(cvPixelBuffer:buffer))
-            if let rectangle {
-                let point = Self.deviceFocusPoint(portraitPoint:rectangle.center)
-                if hypot(point.x-focusPoint.x,point.y-focusPoint.y) > 0.08 && now-focusUpdatedAt > 0.8 { refocus(at:point) }
-            }
-            let focused = now-focusUpdatedAt > 0.35 && device?.isAdjustingFocus != true
-            let captured = gate.observe(rectangle,at:now,focused:focused,captureAllowed:captureAllowed,appearance:appearance(of:CIImage(cvPixelBuffer:buffer),rectangle:rectangle))
-            let waiting = gate.requiresDeparture, progress = gate.progress
-            let hint: String
-            if waiting { hint = frontCaptured ? "Flip the card, or briefly move it out of view." : "Slide in the next card. Briefly clear the guide between cards." }
-            else if !focused { hint = "Focusing… If blurry, move the phone a little farther away." }
-            else if rectangle == nil { hint = "Show all four edges. Try a contrasting background." }
-            else { hint = "Card found. Capturing…" }
-            let currentGeneration = generation
+        let size = CGSize(width:CVPixelBufferGetWidth(buffer),height:CVPixelBufferGetHeight(buffer))
+        let image = CIImage(cvPixelBuffer: buffer)
+        guard let edges = edgeSamples(in: image) else { gate.restartHold(); return }
+        let frameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        let proposals: [CardRectangle]?
+        if boundary.needsSearch(at: frameTime) {
+            proposals = (try? CardBoundaryDetector.proposals(in: image)) ?? []
+        } else {
+            proposals = nil
+        }
+        let rectangle = boundary.observe(edges, proposals: proposals, at: frameTime)
+        let outline = boundary.outline
+        if let rectangle {
+            let point = Self.deviceFocusPoint(portraitPoint:rectangle.center)
+            if hypot(point.x-focusPoint.x,point.y-focusPoint.y) > 0.08 && now-focusUpdatedAt > 0.8 { refocus(at:point) }
+        }
+        let focused = now-focusUpdatedAt > 0.35 && device?.isAdjustingFocus != true
+        // Bridge isolated detection misses visually. The gate validates elapsed time
+        // and corner movement on the next fresh frame; a cached outline cannot fire it.
+        let briefMiss = rectangle == nil && outline != nil && !gate.requiresDeparture && focused && captureAllowed
+        let captured = !briefMiss && gate.observe(rectangle, at: frameTime, focused: focused,
+            captureAllowed: captureAllowed && !boundary.hasChallenger, appearance: edges.appearance(of: rectangle))
+        let waiting = gate.requiresDeparture, progress = gate.progress
+        let hint: String
+        if waiting { hint = frontCaptured ? "Flip the card, or briefly move it out of view." : "Slide in the next card. Briefly clear the guide between cards." }
+        else if outline == nil { hint = "Show all four edges. Try a contrasting background." }
+        else if !focused { hint = "Focusing… If blurry, move the phone a little farther away." }
+        else if captured { hint = "Capturing…" }
+        else { hint = "Hold steady on the card." }
+        let currentGeneration = generation
+        DispatchQueue.main.async { [weak self] in
+            self?.rectangle = outline; self?.waitingForFlip = waiting
+            self?.holdProgress = progress; self?.guidance = hint
+        }
+        if captured, let rectangle {
+            guard let cg = context.createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(origin: .zero,size:size)),
+                  let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.95) else { gate.reset(); return }
+            if !frontCaptured {
+                frontCaptured = true; captureAllowed = false
+                gate.reset(requireDeparture:true)
+            } else if continuous {
+                captureAllowed = false
+                gate.reset(requireDeparture:true)
+            } else { enabled = false }
+            let face = CapturedFace(original: data, crop: rectangle.crop, preview: try? Imaging.cropJPEG(cg, crop: rectangle.crop))
+            // Exactly the detected frame and corners are captured; no second moving-frame exposure.
             DispatchQueue.main.async { [weak self] in
-                self?.rectangle = rectangle; self?.waitingForFlip = waiting
-                self?.holdProgress = progress; self?.guidance = hint
-            }
-            if captured, let rectangle {
-                guard let cg = context.createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(origin: .zero,size:size)),
-                      let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.95) else { gate.reset(); return }
-                if !frontCaptured {
-                    frontCaptured = true; captureAllowed = false
-                    gate.reset(requireDeparture:true)
-                } else if continuous {
-                    captureAllowed = false
-                    gate.reset(requireDeparture:true)
-                } else { enabled = false }
-                let face = CapturedFace(original: data, crop: rectangle.crop, preview: try? Imaging.cropJPEG(cg, crop: rectangle.crop))
-                // Exactly the detected frame and corners are captured; no second moving-frame exposure.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.queue.async {
-                        guard currentGeneration == self.generation else { return }
-                        DispatchQueue.main.async { self.onCapture?(face) }
-                    }
+                guard let self else { return }
+                self.queue.async {
+                    guard currentGeneration == self.generation else { return }
+                    DispatchQueue.main.async { self.onCapture?(face) }
                 }
             }
-        } catch { gate.restartHold() }
+        }
     }
 }
 
